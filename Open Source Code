@@ -18,6 +18,15 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local VirtualUser = game:GetService("VirtualUser")
 local LocalPlayer = Players.LocalPlayer
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- Read the client-side round player data exposed by CurrentRoundClient.
+local CurrentRoundClient
+pcall(function()
+    CurrentRoundClient = require(
+        ReplicatedStorage:WaitForChild("Modules"):WaitForChild("CurrentRoundClient")
+    )
+end)
 
 local coinTweenEnabled = false
 local coinWalkEnabled = false
@@ -52,16 +61,31 @@ local Character
 local Humanoid
 local RootPart
 local Old
+local autoupdate = false
+local updateLoopId = 0
+local autoPlayTweenEnabled = false
+local autoPlayTweenToken = 0
+local autoPlayTweenWorkerToken = 0
+local autoPlayTweenLastProgress = 0
+local activeAutoPlayTween = nil
+local autoPlayTweenCoinsDone = {}
 
 local Connections = {}
 local RenderSteps = {}
--- Finds the closest part currently named "Coin_Server" that we haven't already fired
--- and that's within COIN_MAX_DISTANCE -- farther ones are skipped (not marked done,
--- so they'll naturally get picked up once they're close enough)
+-- Checks that a Coin_Server part still exists in Workspace.
+-- Coin transparency is intentionally not checked.
+local function isValidCoinServer(obj)
+    return obj
+        and obj:IsA("BasePart")
+        and obj:IsDescendantOf(workspace)
+end
+
 local function findClosestCoinServer(fromPos, done)
     local best, bestDist
     for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj.Name == "Coin_Server" and obj:IsA("BasePart") and not done[obj] then
+        if obj.Name == "Coin_Server"
+            and isValidCoinServer(obj)
+            and not done[obj] then
             local dist = (obj.Position - fromPos).Magnitude
             if dist <= COIN_MAX_DISTANCE and (not bestDist or dist < bestDist) then
                 best, bestDist = obj, dist
@@ -180,7 +204,9 @@ local function findEasiestCoinServer(fromPos, done)
     local candidates = {}
 
     for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj.Name == "Coin_Server" and obj:IsA("BasePart") and not done[obj] then
+        if obj.Name == "Coin_Server"
+            and isValidCoinServer(obj)
+            and not done[obj] then
             local dist = (obj.Position - fromPos).Magnitude
             if dist <= COIN_MAX_DISTANCE then
                 table.insert(candidates, {part = obj, dist = dist})
@@ -228,7 +254,11 @@ local function findEasiestCoinServer(fromPos, done)
         end
     end
 
-    return bestPart
+    if bestPart and isValidCoinServer(bestPart) then
+        return bestPart
+    end
+
+    return nil
 end
 -- Checks whether there's a clear line of sight (no solid, collidable obstruction)
 -- between two points. Casts THREE parallel rays -- center, left edge, and right
@@ -472,33 +502,91 @@ local espEnabled = false
 local espHighlights = {}
 local espConnections = {}
 local espCharacterConnections = {}
+local espUpdateToken = 0
 
 local MainTab = Window:CreateTab("Main", nil)
 local SettingsTab = Window:CreateTab("Settings", nil)
--- Checks Character (equipped) and Backpack (own inventory only -- other players'
--- Backpacks are not replicated to your client by Roblox, so this will only catch
--- Knife/Gun for other players when they have it equipped, not sitting unequipped)
+-- ESP colors are based on CurrentRoundClient.PlayerData role information.
+-- Dead players and missing/unknown role data use white.
+local function getPlayerRoundData(player)
+    local playerData = CurrentRoundClient and CurrentRoundClient.PlayerData
+    if type(playerData) ~= "table" then
+        return nil
+    end
+
+    local data = playerData[player.Name]
+    if type(data) == "table" then
+        return data
+    end
+
+    -- Fallback in case the table key casing differs from Player.Name.
+    local wantedName = string.lower(player.Name)
+    for name, entry in pairs(playerData) do
+        if type(name) == "string" and string.lower(name) == wantedName
+            and type(entry) == "table" then
+            return entry
+        end
+    end
+
+    return nil
+end
+
+local function hasGun(player)
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    local character = player.Character
+
+    if backpack and backpack:FindFirstChild("Gun") then
+        return true
+    end
+
+    if character and character:FindFirstChild("Gun") then
+        return true
+    end
+
+    return false
+end
+
 local function getHighlightColor(player, character)
-    local hasKnife = character:FindFirstChild("Knife", true)
-    local hasGun = character:FindFirstChild("Gun", true)
+    local data = getPlayerRoundData(player)
 
-    local backpack = player:FindFirstChild("Backpack")
-    if backpack then
-        hasKnife = hasKnife or backpack:FindFirstChild("Knife", true)
-        hasGun = hasGun or backpack:FindFirstChild("Gun", true)
+    if not data then
+        return Color3.fromRGB(255, 255, 255) -- white: unknown
     end
 
-    if hasKnife then
-        return Color3.fromRGB(255, 0, 0) -- red
-    elseif hasGun then
-        return Color3.fromRGB(0, 0, 255) -- blue
-    else
-        return Color3.fromRGB(0, 255, 0) -- green
+    if data.Dead == true then
+        return Color3.fromRGB(255, 255, 255) -- white: dead
     end
+
+    local role = string.lower(tostring(data.Role or ""))
+
+    if role == "murderer" then
+        return Color3.fromRGB(255, 0, 0) -- red: Murderer
+    elseif role == "sheriff" then
+        return Color3.fromRGB(0, 85, 255) -- blue: Sheriff
+    elseif role == "hero" then
+        return Color3.fromRGB(255, 220, 0) -- yellow: Hero
+    elseif role == "innocent" and hasGun(player) then
+        return Color3.fromRGB(255, 220, 0) -- yellow: Innocent carrying a Gun
+    elseif role == "innocent" then
+        return Color3.fromRGB(0, 255, 0) -- green: Innocent
+    end
+
+    return Color3.fromRGB(255, 255, 255) -- white: unknown role
+end
+
+local function updateESPColor(player, character)
+    local highlight = espHighlights[player]
+    if not highlight or not character then return end
+
+    local color = getHighlightColor(player, character)
+    highlight.FillColor = color
+    highlight.OutlineColor = color
 end
 
 local function addESP(player)
-    if not espEnabled or espHighlights[player] or player.Parent ~= Players then return end
+    if not espEnabled or espHighlights[player] or player.Parent ~= Players then
+        return
+    end
 
     local character = player.Character
     if not character then return end
@@ -506,43 +594,50 @@ local function addESP(player)
     local highlight = Instance.new("Highlight")
     highlight.FillTransparency = 0.5
     highlight.OutlineTransparency = 0
-    highlight.FillColor = getHighlightColor(player, character)
-    highlight.OutlineColor = highlight.FillColor
+
+    local color = getHighlightColor(player, character)
+    highlight.FillColor = color
+    highlight.OutlineColor = color
     highlight.Parent = character
 
     espHighlights[player] = highlight
+
     local connections = {}
     espConnections[player] = connections
-    -- keep the color updated if they pick up/drop Knife or Gun later
+
+    -- Update when a visible tool or character part is added.
     table.insert(connections, character.DescendantAdded:Connect(function()
-        if espHighlights[player] then
-            espHighlights[player].FillColor = getHighlightColor(player, character)
-            espHighlights[player].OutlineColor = espHighlights[player].FillColor
-        end
+        updateESPColor(player, character)
     end))
+
+    -- Update after a visible tool or character part is removed.
     table.insert(connections, character.DescendantRemoving:Connect(function()
         task.defer(function()
-            if espHighlights[player] then
-                espHighlights[player].FillColor = getHighlightColor(player, character)
-                espHighlights[player].OutlineColor = espHighlights[player].FillColor
-            end
+            updateESPColor(player, character)
         end)
     end))
-    -- also react to the player's own Backpack changing (covers the LocalPlayer case)
-    local backpack = player:FindFirstChild("Backpack")
-    if backpack then
-        table.insert(connections, backpack.ChildAdded:Connect(function()
-            if espHighlights[player] then
-                espHighlights[player].FillColor = getHighlightColor(player, character)
-                espHighlights[player].OutlineColor = espHighlights[player].FillColor
-            end
+
+    -- Update when the character's health changes.
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        table.insert(connections, humanoid.HealthChanged:Connect(function()
+            updateESPColor(player, character)
         end))
-        table.insert(connections, backpack.ChildRemoved:Connect(function()
-            if espHighlights[player] then
-                espHighlights[player].FillColor = getHighlightColor(player, character)
-                espHighlights[player].OutlineColor = espHighlights[player].FillColor
-            end
-        end))
+    end
+
+    -- Track Backpack changes for your own player only.
+    if player == LocalPlayer then
+        local backpack = player:FindFirstChild("Backpack")
+
+        if backpack then
+            table.insert(connections, backpack.ChildAdded:Connect(function()
+                updateESPColor(player, character)
+            end))
+
+            table.insert(connections, backpack.ChildRemoved:Connect(function()
+                updateESPColor(player, character)
+            end))
+        end
     end
 end
 
@@ -764,18 +859,19 @@ local function ScanPlayers()
         end
     end
 end
--- Places every held player close in front of you, every frame
+-- Places every held player at one fixed position in front of you
 local function HoldPlayers()
     local localChar = LocalPlayer.Character
     local localRoot = localChar and localChar:FindFirstChild("HumanoidRootPart")
     if not localRoot then return end
 
-    local slot = 0
+    local frontPosition = localRoot.CFrame * CFrame.new(0, 0, -2)
+
     for _, player in ipairs(BroughtPlayers) do
         local char = player.Character
         local root = char and char:FindFirstChild("HumanoidRootPart")
+
         if root and player.Parent == Players then
-            -- Save the original position the first time we hold this player
             if SavedState[player] == nil or SavedState[player].Root ~= root then
                 SavedState[player] = {
                     Root = root,
@@ -784,19 +880,13 @@ local function HoldPlayers()
                 }
             end
 
-            local column = (slot %3) - 1          -- -1, 0, 1 (left, middle, right)
-            local row = math.floor(slot / 3)
-            local offset = Vector3.new(column * 2.5, 0, -(3 + row * 2.5))
-
             root.Anchored = true
-            root.CFrame = localRoot.CFrame * CFrame.new(offset)
+            root.CFrame = frontPosition
             root.AssemblyLinearVelocity = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
-            slot = slot + 1
         end
     end
 end
-
 -- Adds a captured group to the held list and keeps them in front of you until Refresh
 local function BringPlayers(mode)
     local localChar = LocalPlayer.Character
@@ -908,12 +998,14 @@ MainTab:CreateToggle({
                         tween:Play()
                         tween.Completed:Wait()
 
-                        pcall(function()
-                            firetouchinterest(root, part, 0)
-                            firetouchinterest(root, part, 1)
-                        end)
-                        done[part] = true
-                        task.wait(COIN_DELAY)
+                        if isValidCoinServer(part) then
+                            pcall(function()
+                                firetouchinterest(root, part, 0)
+                                firetouchinterest(root, part, 1)
+                            end)
+                            done[part] = true
+                            task.wait(COIN_DELAY)
+                        end
                     end
                 end
             end
@@ -964,16 +1056,19 @@ MainTab:CreateToggle({
                         local reached = walkToPosition(humanoid, root, part.Position, isStillEnabled)
 
                         if reached and coinWalkEnabled then
-                            pcall(function()
-                                firetouchinterest(root, part, 0)
-                                firetouchinterest(root, part, 1)
-                            end)
-                            done[part] = true
-                            task.wait(COIN_DELAY)
+                            if isValidCoinServer(part) then
+                                pcall(function()
+                                    firetouchinterest(root, part, 0)
+                                    firetouchinterest(root, part, 1)
+                                end)
+                                done[part] = true
+                                task.wait(COIN_DELAY)
+                            end
                         elseif coinWalkEnabled then
-                            -- couldn't reach this one (ran out of recompute attempts) --
-                            -- give up on it permanently and move on to the next closest
-                            done[part] = true
+                            -- Only blacklist a failed coin if it still exists.
+                            if isValidCoinServer(part) then
+                                done[part] = true
+                            end
                             task.wait(0.3)
                         else
                             -- toggle was turned off mid-walk; just stop, don't mark done
@@ -1006,6 +1101,7 @@ MainTab:CreateToggle({
         espEnabled = value
 
         if not value then
+            espUpdateToken += 1
             local playersToRemove = {}
             for player in pairs(espHighlights) do
                 table.insert(playersToRemove, player)
@@ -1017,6 +1113,24 @@ MainTab:CreateToggle({
         end
 
         refreshAllESP()
+
+        -- Role/dead values can change without a character or tool event.
+        -- Poll the client player-data table while ESP is enabled.
+        local updateToken = (espUpdateToken or 0) + 1
+        espUpdateToken = updateToken
+        task.spawn(function()
+            while espEnabled and espUpdateToken == updateToken do
+                for _, player in ipairs(Players:GetPlayers()) do
+                    local character = player.Character
+                    if character and espHighlights[player] then
+                        updateESPColor(player, character)
+                    elseif character then
+                        addESP(player)
+                    end
+                end
+                task.wait(0.25)
+            end
+        end)
     end,
 })
 
@@ -1250,17 +1364,20 @@ MainTab:CreateButton({
 })
 
 MainTab:CreateToggle({
-    Name = "Auto Refresh Player List ",
+    Name = "Auto Refresh Player List",
     CurrentValue = false,
-    Flag = "PrintLoopToggle",
+    Flag = "RefreshLoopToggle",
     Callback = function(Value)
         autoupdate = Value
+        updateLoopId = updateLoopId + 1
+
+        local currentLoop = updateLoopId
 
         if Value then
             task.spawn(function()
-                while autoupdate do
-                    ScanPlayers()
-                    task.wait(0.1) -- Waits 0.1 second between prints
+                while autoupdate and currentLoop == updateLoopId do
+                    pcall(ScanPlayers)
+                    task.wait(0.1)
                 end
             end)
         end
@@ -1909,13 +2026,15 @@ local function autoIdleStep(humanoid, root, startRole)
         if coin then
             local reached = walkToPosition(humanoid, root, coin.Position, stillOk)
             if reached and stillOk() then
-                pcall(function()
-                    firetouchinterest(root, coin, 0)
-                    firetouchinterest(root, coin, 1)
-                end)
-                autoCoinDone[coin] = true
-            elseif stillOk() then
-                autoCoinDone[coin] = true -- unreachable, don't retry it
+                if isValidCoinServer(coin) then
+                    pcall(function()
+                        firetouchinterest(root, coin, 0)
+                        firetouchinterest(root, coin, 1)
+                    end)
+                    autoCoinDone[coin] = true
+                end
+            elseif stillOk() and isValidCoinServer(coin) then
+                autoCoinDone[coin] = true -- still exists but unreachable; don't retry it
             end
             task.wait(0.2)
             return
@@ -2057,6 +2176,311 @@ MainTab:CreateToggle({
         end
     end,
 })
+
+local function autoPlayTweenMove(root, destination, stillEnabled)
+    if not root or not root.Parent or not stillEnabled() then
+        return false
+    end
+
+    local targetCFrame
+    if typeof(destination) == "CFrame" then
+        targetCFrame = destination
+    elseif typeof(destination) == "Vector3" then
+        targetCFrame = CFrame.new(destination) * (root.CFrame - root.Position)
+    else
+        return false
+    end
+
+    local distance = (targetCFrame.Position - root.Position).Magnitude
+    if distance <= 1 then
+        return true
+    end
+
+    local speed = math.max(tonumber(COIN_TWEEN_SPEED) or 25, 1)
+    local duration = math.clamp(distance / speed, 0.12, 8)
+    local tween
+
+    -- Only one movement tween may control the character at a time.
+    if activeAutoPlayTween then
+        pcall(function()
+            activeAutoPlayTween:Cancel()
+        end)
+        activeAutoPlayTween = nil
+    end
+
+    local created, createError = pcall(function()
+        tween = TweenService:Create(
+            root,
+            TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+            { CFrame = targetCFrame }
+        )
+    end)
+
+    if not created or not tween then
+        warn("[Auto Play (Tween)] Could not create movement tween: " .. tostring(createError))
+        return false
+    end
+
+    activeAutoPlayTween = tween
+
+    local played, playError = pcall(function()
+        tween:Play()
+    end)
+
+    if not played then
+        warn("[Auto Play (Tween)] Could not start movement tween: " .. tostring(playError))
+        if activeAutoPlayTween == tween then
+            activeAutoPlayTween = nil
+        end
+        return false
+    end
+
+    -- Poll with a hard timeout so a tween can never hold the worker forever.
+    local deadline = os.clock() + duration + 3
+    while stillEnabled()
+        and root.Parent
+        and tween.PlaybackState == Enum.PlaybackState.Playing
+        and os.clock() < deadline do
+        task.wait(0.08)
+    end
+
+    local playbackState = tween.PlaybackState
+    if playbackState == Enum.PlaybackState.Playing then
+        pcall(function()
+            tween:Cancel()
+        end)
+    end
+
+    if activeAutoPlayTween == tween then
+        activeAutoPlayTween = nil
+    end
+
+    return playbackState == Enum.PlaybackState.Completed
+        and stillEnabled()
+        and root.Parent ~= nil
+end
+
+local function autoPlayTweenLoop(myToken, myWorkerToken)
+    local function stillEnabled()
+        return autoPlayTweenEnabled
+            and autoPlayTweenToken == myToken
+            and autoPlayTweenWorkerToken == myWorkerToken
+    end
+
+    while stillEnabled() do
+        local ok, err = xpcall(function()
+            local character = LocalPlayer.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+            if not root or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.4)
+                return
+            end
+
+            local role = getRole()
+
+            if role == "knife" then
+                local tool = equipTool(humanoid, character, "Knife")
+                local closestPlayer, closestPosition, closestDistance
+
+                for _, player in ipairs(Players:GetPlayers()) do
+                    if player ~= LocalPlayer then
+                        local position = getAimPos(player)
+                        if position then
+                            local distance = (position - root.Position).Magnitude
+                            if not closestDistance or distance < closestDistance then
+                                closestPlayer = player
+                                closestPosition = position
+                                closestDistance = distance
+                            end
+                        end
+                    end
+                end
+
+                if closestPlayer and closestPosition then
+                    local origin = (character:FindFirstChild("Head") or root).Position
+
+                    if tick() - lastThrow >= AUTO_THROW_COOLDOWN
+                        and hasClearShot(origin, closestPosition) then
+                        fireAimed("KnifeThrown", origin, closestPosition)
+                        lastThrow = tick()
+                    end
+
+                    if closestDistance <= AUTO_STAB_RANGE then
+                        if tool and tool.Parent == character then
+                            pcall(function()
+                                tool:Activate()
+                            end)
+                        end
+                    else
+                        autoPlayTweenMove(root, closestPosition, stillEnabled)
+                    end
+                end
+
+            elseif role == "gun" then
+                equipTool(humanoid, character, "Gun")
+                local _, murdererPosition, distance = findMurderer(root.Position)
+
+                if murdererPosition and distance then
+                    local origin = (character:FindFirstChild("Head") or root).Position
+
+                    if hasClearShot(origin, murdererPosition)
+                        and distance <= AUTO_SHOOT_RANGE
+                        and tick() - lastShot >= AUTO_SHOOT_COOLDOWN then
+                        lastShot = tick()
+                        fireAimed("Shoot", origin, murdererPosition)
+                    end
+
+                    if distance > AUTO_SHOOT_STANDOFF then
+                        local direction = root.Position - murdererPosition
+                        if direction.Magnitude > 0.01 then
+                            autoPlayTweenMove(
+                                root,
+                                murdererPosition + direction.Unit * AUTO_SHOOT_STANDOFF,
+                                stillEnabled
+                            )
+                        end
+                    end
+                end
+
+            else
+                local _, threatPosition = findThreat(root)
+
+                if threatPosition then
+                    local away = Vector3.new(
+                        root.Position.X - threatPosition.X,
+                        0,
+                        root.Position.Z - threatPosition.Z
+                    )
+
+                    if away.Magnitude > 0.01 then
+                        away = away.Unit
+                        for _, degrees in ipairs({0, 25, -25, 50, -50, 80, -80, 120, -120}) do
+                            local angle = math.rad(degrees)
+                            local direction = Vector3.new(
+                                away.X * math.cos(angle) - away.Z * math.sin(angle),
+                                0,
+                                away.X * math.sin(angle) + away.Z * math.cos(angle)
+                            )
+
+                            if isRunClear(root, direction, 25)
+                                and hasGround(root.Position + direction * 25) then
+                                autoPlayTweenMove(
+                                    root,
+                                    root.Position + direction * 25,
+                                    stillEnabled
+                                )
+                                break
+                            end
+                        end
+                    end
+                else
+                    local drop = getGunDrop()
+
+                    if drop and drop:IsDescendantOf(workspace) then
+                        autoPlayTweenMove(root, drop.Position, stillEnabled)
+
+                        if stillEnabled() and drop:IsDescendantOf(workspace) then
+                            pcall(function()
+                                firetouchinterest(root, drop, 0)
+                                firetouchinterest(root, drop, 1)
+                            end)
+                        end
+                    else
+                        local coin = findClosestCoinServer(
+                            root.Position,
+                            autoPlayTweenCoinsDone
+                        )
+
+                        if coin and isValidCoinServer(coin) then
+                            autoPlayTweenMove(root, coin.Position, stillEnabled)
+
+                            if stillEnabled() and isValidCoinServer(coin) then
+                                pcall(function()
+                                    firetouchinterest(root, coin, 0)
+                                    firetouchinterest(root, coin, 1)
+                                end)
+                                autoPlayTweenCoinsDone[coin] = true
+                            end
+                        else
+                            task.wait(0.4)
+                        end
+                    end
+                end
+            end
+        end, debug.traceback)
+
+        if not ok then
+            warn("[Auto Play (Tween)] Cycle error:\n" .. tostring(err))
+            task.wait(0.4)
+        end
+
+        if stillEnabled() then
+            task.wait(0.12)
+        end
+    end
+end
+
+MainTab:CreateToggle({
+    Name = "Auto Play (Tween)",
+    CurrentValue = false,
+    Flag = "AutoPlayTweenToggle",
+
+    Callback = function(value)
+        autoPlayTweenEnabled = value
+        autoPlayTweenToken += 1
+        autoPlayTweenWorkerToken += 1
+
+        local myToken = autoPlayTweenToken
+
+        if not value then
+            if activeAutoPlayTween then
+                pcall(function()
+                    activeAutoPlayTween:Cancel()
+                end)
+                activeAutoPlayTween = nil
+            end
+            return
+        end
+
+        autoPlayTweenCoinsDone = {}
+        scanGunDrop()
+
+        task.spawn(function()
+            -- Supervisor keeps exactly one current worker alive. If a worker
+            -- errors out or exits unexpectedly, a fresh one is started.
+            while autoPlayTweenEnabled and autoPlayTweenToken == myToken do
+                local workerToken = autoPlayTweenWorkerToken
+                local workerFinished = false
+
+                task.spawn(function()
+                    local ok, err = xpcall(function()
+                        autoPlayTweenLoop(myToken, workerToken)
+                    end, debug.traceback)
+
+                    if not ok then
+                        warn("[Auto Play (Tween) Worker] " .. tostring(err))
+                    end
+
+                    workerFinished = true
+                end)
+
+                while autoPlayTweenEnabled
+                    and autoPlayTweenToken == myToken
+                    and autoPlayTweenWorkerToken == workerToken
+                    and not workerFinished do
+                    task.wait(0.5)
+                end
+
+                if autoPlayTweenEnabled and autoPlayTweenToken == myToken then
+                    task.wait(0.35)
+                end
+            end
+        end)
+    end,
+})
+
 -- ================= Settings tab =================
 SettingsTab:CreateButton({
     Name = "Rejoin",
