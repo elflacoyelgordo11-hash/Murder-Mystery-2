@@ -19,6 +19,8 @@ local RunService = game:GetService("RunService")
 local VirtualUser = game:GetService("VirtualUser")
 local LocalPlayer = Players.LocalPlayer
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
 
 -- Read the client-side round player data exposed by CurrentRoundClient.
 local CurrentRoundClient
@@ -32,16 +34,14 @@ local coinTweenEnabled = false
 local coinWalkEnabled = false
 local COIN_TWEEN_SPEED = 25   -- studs/sec for tween.
 local COIN_DELAY = 1.5        -- seconds to wait after firing each coin before moving to the next
-local COIN_MAX_DISTANCE = 5000 -- studs -- coins farther than this are ignored until closer
+-- Coin selection has no fixed distance cap; the round Dead flag controls eligibility.
 local silentAimEnabled = false
-local SILENT_AIM_MAX_DISTANCE = 5000 -- knife throws skip anyone this far or farther
 local SILENT_AIM_FOV = 90 -- total cone angle in degrees, centered on your camera's crosshair
 local autoPlayEnabled = false
 local autoPlayToken = 0
 local autoCoinDone = {}
 local autoupdate = false
 local lastShot, lastThrow = 0, 0
-local AUTO_MAX_DISTANCE = 5000   -- knife targets / GunDrop range
 local AUTO_SHOOT_RANGE = 250     -- sheriff only fires inside this range
 local AUTO_SHOOT_STANDOFF = 40   -- sheriff stops chasing once this close with a clear line
 local AUTO_SHOOT_COOLDOWN = 0.6
@@ -69,9 +69,106 @@ local autoPlayTweenWorkerToken = 0
 local autoPlayTweenLastProgress = 0
 local activeAutoPlayTween = nil
 local autoPlayTweenCoinsDone = {}
+local autoPlayTweenSavedPosition = nil
+local autoPlayTweenAtStandby = false
+local AUTO_PLAY_TWEEN_COIN_TARGET = 50
+local AUTO_PLAY_TWEEN_STANDBY_POSITION = Vector3.new(-408, 38, 477)
 
 local Connections = {}
 local RenderSteps = {}
+-- ESP colors are based on CurrentRoundClient.PlayerData role information.
+-- Dead players and missing/unknown role data use white.
+local function getPlayerRoundData(player)
+    local playerData = CurrentRoundClient and CurrentRoundClient.PlayerData
+    if type(playerData) ~= "table" or not player then
+        return nil
+    end
+
+    -- First support tables keyed directly by username or UserId.
+    local direct = playerData[player.Name] or playerData[tostring(player.UserId)] or playerData[player.UserId]
+    if type(direct) == "table" then
+        return direct
+    end
+
+    -- MM2's round table stores Coins and Dead together in each player's record.
+    -- Find the local record by its Player and/or UserId fields.
+    for key, entry in pairs(playerData) do
+        if type(entry) == "table" then
+            local entryUserId = tonumber(entry.UserId or entry.userId or entry.UserID)
+            local entryPlayer = entry.Player or entry.player
+            local playerMatches = false
+
+            if typeof(entryPlayer) == "Instance" and entryPlayer:IsA("Player") then
+                playerMatches = entryPlayer == player or entryPlayer.UserId == player.UserId
+            elseif type(entryPlayer) == "string" then
+                playerMatches = string.lower(entryPlayer) == string.lower(player.Name)
+            elseif type(entryPlayer) == "table" then
+                local entryName = entryPlayer.Name or entryPlayer.name
+                local entryId = tonumber(entryPlayer.UserId or entryPlayer.userId)
+                playerMatches = (type(entryName) == "string" and string.lower(entryName) == string.lower(player.Name))
+                    or (entryId ~= nil and entryId == player.UserId)
+            end
+
+            if playerMatches or (entryUserId ~= nil and entryUserId == player.UserId) then
+                return entry
+            end
+
+            -- Some versions use the username/UserId as the record's table key.
+            if type(key) == "string" and string.lower(key) == string.lower(player.Name) then
+                return entry
+            end
+            if tonumber(key) == player.UserId then
+                return entry
+            end
+        end
+    end
+
+    return nil
+end
+
+-- Coin farming is paused only when the local player's round data says Dead == true.
+-- Missing data is treated as not-dead so coin detection is not unnecessarily blocked.
+local function isLocalPlayerDead()
+    local data = getPlayerRoundData(LocalPlayer)
+    return data ~= nil and data.Dead == true
+end
+
+local function getLocalRoundCoinCount()
+    -- CurrentRoundClient.PlayerData is confirmed to be keyed by username.
+    -- Coins and Dead are stored together in this exact player record.
+    local playerData = CurrentRoundClient and CurrentRoundClient.PlayerData
+    if type(playerData) ~= "table" then
+        return nil
+    end
+
+    local record = playerData[LocalPlayer.Name]
+
+    -- Fallback to UserId in case the table key changes, but still require
+    -- the record's UserId to match this local player.
+    if type(record) ~= "table" then
+        for _, entry in pairs(playerData) do
+            if type(entry) == "table"
+                and tonumber(entry.UserId) == tonumber(LocalPlayer.UserId) then
+                record = entry
+                break
+            end
+        end
+    end
+
+    if type(record) ~= "table"
+        or tonumber(record.UserId) ~= tonumber(LocalPlayer.UserId) then
+        return nil
+    end
+
+    return tonumber(record.Coins)
+end
+-- Only players explicitly marked Dead = false are valid round targets.
+-- Unknown/missing round data is skipped rather than treated as alive.
+local function isRoundPlayerAlive(player)
+    local data = getPlayerRoundData(player)
+    return data ~= nil and data.Dead == false
+end
+
 -- Checks that a Coin_Server part still exists in Workspace.
 -- Coin transparency is intentionally not checked.
 local function isValidCoinServer(obj)
@@ -81,13 +178,18 @@ local function isValidCoinServer(obj)
 end
 
 local function findClosestCoinServer(fromPos, done)
+    -- Never select coins while the local player is marked dead in round data.
+    if isLocalPlayerDead() then
+        return nil
+    end
+
     local best, bestDist
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj.Name == "Coin_Server"
             and isValidCoinServer(obj)
             and not done[obj] then
             local dist = (obj.Position - fromPos).Magnitude
-            if dist <= COIN_MAX_DISTANCE and (not bestDist or dist < bestDist) then
+            if not bestDist or dist < bestDist then
                 best, bestDist = obj, dist
             end
         end
@@ -201,6 +303,11 @@ end
 local EASIEST_CANDIDATE_COUNT = 5
 
 local function findEasiestCoinServer(fromPos, done)
+    -- Never select coins while the local player is marked dead in round data.
+    if isLocalPlayerDead() then
+        return nil
+    end
+
     local candidates = {}
 
     for _, obj in ipairs(workspace:GetDescendants()) do
@@ -208,9 +315,7 @@ local function findEasiestCoinServer(fromPos, done)
             and isValidCoinServer(obj)
             and not done[obj] then
             local dist = (obj.Position - fromPos).Magnitude
-            if dist <= COIN_MAX_DISTANCE then
-                table.insert(candidates, {part = obj, dist = dist})
-            end
+            table.insert(candidates, {part = obj, dist = dist})
         end
     end
 
@@ -503,33 +608,11 @@ local espHighlights = {}
 local espConnections = {}
 local espCharacterConnections = {}
 local espUpdateToken = 0
+local colorBlindModeEnabled = false
+local espRoleLabels = {}
 
 local MainTab = Window:CreateTab("Main", nil)
 local SettingsTab = Window:CreateTab("Settings", nil)
--- ESP colors are based on CurrentRoundClient.PlayerData role information.
--- Dead players and missing/unknown role data use white.
-local function getPlayerRoundData(player)
-    local playerData = CurrentRoundClient and CurrentRoundClient.PlayerData
-    if type(playerData) ~= "table" then
-        return nil
-    end
-
-    local data = playerData[player.Name]
-    if type(data) == "table" then
-        return data
-    end
-
-    -- Fallback in case the table key casing differs from Player.Name.
-    local wantedName = string.lower(player.Name)
-    for name, entry in pairs(playerData) do
-        if type(name) == "string" and string.lower(name) == wantedName
-            and type(entry) == "table" then
-            return entry
-        end
-    end
-
-    return nil
-end
 
 local function hasGun(player)
     local backpack = player:FindFirstChildOfClass("Backpack")
@@ -560,27 +643,95 @@ local function getHighlightColor(player, character)
     local role = string.lower(tostring(data.Role or ""))
 
     if role == "murderer" then
-        return Color3.fromRGB(255, 0, 0) -- red: Murderer
-    elseif role == "sheriff" then
-        return Color3.fromRGB(0, 85, 255) -- blue: Sheriff
-    elseif role == "hero" then
-        return Color3.fromRGB(255, 220, 0) -- yellow: Hero
-    elseif role == "innocent" and hasGun(player) then
-        return Color3.fromRGB(255, 220, 0) -- yellow: Innocent carrying a Gun
-    elseif role == "innocent" then
-        return Color3.fromRGB(0, 255, 0) -- green: Innocent
+    return Color3.fromRGB(255, 0, 0) -- red
+elseif role == "sheriff" then
+    return Color3.fromRGB(0, 85, 255) -- blue
+elseif role == "innocent" and hasGun(player) then
+    return Color3.fromRGB(255, 220, 0) -- yellow: Hero
+elseif role == "innocent" then
+    return Color3.fromRGB(0, 255, 0) -- green
+elseif role == "hero" then
+    return Color3.fromRGB(255, 220, 0) -- yellow
+end
+
+return Color3.fromRGB(255, 255, 255) -- white: unknown role
+end
+
+local function getESPRoleText(player)
+    local data = getPlayerRoundData(player)
+    if not data then return "UNKNOWN ROLE" end
+    if data.Dead == true then return "DEAD" end
+
+    local role = string.lower(tostring(data.Role or ""))
+    if role == "murderer" then return "MURDERER" end
+    if role == "sheriff" then return "SHERIFF" end
+    if role == "hero" or (role == "innocent" and hasGun(player)) then
+        return "HERO"
+    end
+    if role == "innocent" then return "INNOCENT" end
+    return "UNKNOWN ROLE"
+end
+
+local function updateESPLabel(player, character)
+    if not colorBlindModeEnabled or not espEnabled or not character then
+        local oldLabel = espRoleLabels[player]
+        if oldLabel then
+            oldLabel:Destroy()
+            espRoleLabels[player] = nil
+        end
+        return
     end
 
-    return Color3.fromRGB(255, 255, 255) -- white: unknown role
+    local labelGui = espRoleLabels[player]
+    if not labelGui or not labelGui.Parent then
+        local adornee = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart")
+        if not adornee then return end
+
+        labelGui = Instance.new("BillboardGui")
+        labelGui.Name = "MOUSED_ColorBlindRoleLabel"
+        labelGui.Adornee = adornee
+        labelGui.Size = UDim2.fromOffset(150, 32)
+        labelGui.StudsOffset = Vector3.new(0, 3.2, 0)
+        labelGui.AlwaysOnTop = true
+        labelGui.MaxDistance = 500
+
+        local textLabel = Instance.new("TextLabel")
+        textLabel.Name = "RoleText"
+        textLabel.Size = UDim2.fromScale(1, 1)
+        textLabel.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+        textLabel.BackgroundTransparency = 0.2
+        textLabel.BorderSizePixel = 0
+        textLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+        textLabel.TextStrokeTransparency = 0.25
+        textLabel.Font = Enum.Font.GothamBold
+        -- Keep the role text at a constant on-screen size at every distance.
+        textLabel.TextScaled = false
+        textLabel.TextSize = 16
+        textLabel.TextWrapped = false
+        textLabel.Parent = labelGui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 5)
+        corner.Parent = textLabel
+
+        labelGui.Parent = character
+        espRoleLabels[player] = labelGui
+    end
+
+    local textLabel = labelGui:FindFirstChild("RoleText")
+    if textLabel then
+        textLabel.Text = getESPRoleText(player)
+    end
 end
 
 local function updateESPColor(player, character)
     local highlight = espHighlights[player]
-    if not highlight or not character then return end
-
-    local color = getHighlightColor(player, character)
-    highlight.FillColor = color
-    highlight.OutlineColor = color
+    if highlight and character then
+        local color = getHighlightColor(player, character)
+        highlight.FillColor = color
+        highlight.OutlineColor = color
+    end
+    updateESPLabel(player, character)
 end
 
 local function addESP(player)
@@ -601,6 +752,7 @@ local function addESP(player)
     highlight.Parent = character
 
     espHighlights[player] = highlight
+    updateESPLabel(player, character)
 
     local connections = {}
     espConnections[player] = connections
@@ -655,6 +807,12 @@ local function removeESP(player)
 
     if highlight then
         highlight:Destroy()
+    end
+
+    local roleLabel = espRoleLabels[player]
+    espRoleLabels[player] = nil
+    if roleLabel then
+        roleLabel:Destroy()
     end
 end
 
@@ -904,9 +1062,15 @@ local function BringPlayers(mode)
     local added = 0
     for _, player in ipairs(CapturedPlayers[mode]) do
         if not alreadyHeld[player] and player.Parent == Players then
-            table.insert(BroughtPlayers, player)
-            alreadyHeld[player] = true
-            added = added + 1
+            -- Read the current round record at click time; skip players marked dead.
+            local roundData = getPlayerRoundData(player)
+            local isDead = roundData and roundData.Dead == true
+
+            if not isDead then
+                table.insert(BroughtPlayers, player)
+                alreadyHeld[player] = true
+                added = added + 1
+            end
         end
     end
 
@@ -1094,6 +1258,281 @@ MainTab:CreateToggle({
     end
 })
 
+-- ================= Color Blind World ESP Labels =================
+local coinESPLabels = {}
+local trapESPLabels = {}
+local gunDropESPLabels = {}
+
+local function removeWorldESPLabel(target, labelTable)
+    local gui = labelTable[target]
+    if gui then
+        gui:Destroy()
+        labelTable[target] = nil
+    end
+end
+
+local function setWorldESPLabel(target, labelText, enabled, labelTable)
+    if not colorBlindModeEnabled or not enabled or not target or not target.Parent then
+        removeWorldESPLabel(target, labelTable)
+        return
+    end
+
+    local adornee
+    if target:IsA("BasePart") then
+        adornee = target
+    elseif target:IsA("Model") then
+        adornee = target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart", true)
+    end
+    if not adornee then return end
+
+    local gui = labelTable[target]
+    if not gui or not gui.Parent then
+        gui = Instance.new("BillboardGui")
+        gui.Name = "MOUSED_ColorBlindWorldLabel"
+        gui.Adornee = adornee
+        gui.Size = UDim2.fromOffset(100, 26)
+        gui.StudsOffset = Vector3.new(0, 2, 0)
+        gui.AlwaysOnTop = true
+        gui.MaxDistance = 500
+
+        local text = Instance.new("TextLabel")
+        text.Name = "Label"
+        text.Size = UDim2.fromScale(1, 1)
+        text.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+        text.BackgroundTransparency = 0.2
+        text.BorderSizePixel = 0
+        text.TextColor3 = Color3.fromRGB(255, 255, 255)
+        text.TextStrokeTransparency = 0.25
+        text.Font = Enum.Font.GothamBold
+        -- Fixed pixel text size prevents distance-based text scaling.
+        text.TextScaled = false
+        text.TextSize = 16
+        text.TextWrapped = false
+        text.Text = labelText
+        text.Parent = gui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 5)
+        corner.Parent = text
+
+        gui.Parent = adornee
+        labelTable[target] = gui
+    else
+        gui.Adornee = adornee
+        local text = gui:FindFirstChild("Label")
+        if text then text.Text = labelText end
+    end
+end
+
+-- ================= Coin ESP and Trap ESP =================
+local coinESPEnabled = false
+local coinESPHighlights = {}
+local coinESPAddedConnection = nil
+local coinESPRemovingConnection = nil
+
+-- MM2 coins can be stored inside CoinContainer models/folders and may not
+-- be named Coin_Server. Check attributes, visual parts, names, and ancestors.
+local function isCoinESPTarget(obj)
+    if not obj or not obj:IsA("BasePart") then
+        return false
+    end
+
+    local function hasCoinId(instance)
+        if not instance then return false end
+        return instance:GetAttribute("CoinID") ~= nil
+            or (instance:GetAttribute("ItemID") ~= nil
+                and tostring(instance:GetAttribute("ItemID")):lower():find("candy", 1, true) == nil)
+    end
+
+    if hasCoinId(obj) then
+        return true
+    end
+
+    local visual = obj:FindFirstChild("CoinVisual")
+    if visual and hasCoinId(visual) then
+        return true
+    end
+
+    local name = obj.Name:lower()
+    if name:find("candy", 1, true) then
+        return false
+    end
+    if name:find("coin", 1, true) then
+        return true
+    end
+
+    local ancestor = obj.Parent
+    while ancestor and ancestor ~= workspace do
+        local ancestorName = ancestor.Name:lower()
+        if ancestorName:find("candy", 1, true) then
+            return false
+        end
+        if ancestorName == "coincontainer"
+            or ancestorName == "itemcontainer"
+            or ancestorName == "coin"
+            or ancestorName:find("coin", 1, true) then
+            return true
+        end
+        if hasCoinId(ancestor) then
+            return true
+        end
+        ancestor = ancestor.Parent
+    end
+
+    return false
+end
+
+local function addCoinESP(coin)
+    if not coinESPEnabled or not isCoinESPTarget(coin) or coinESPHighlights[coin] then
+        return
+    end
+
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "MOUSED_CoinESP"
+    highlight.Adornee = coin
+    highlight.FillColor = Color3.fromRGB(255, 215, 0)
+    highlight.OutlineColor = Color3.fromRGB(255, 235, 120)
+    highlight.FillTransparency = 0.35
+    highlight.OutlineTransparency = 0
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = workspace
+    coinESPHighlights[coin] = highlight
+    setWorldESPLabel(coin, "COIN", coinESPEnabled, coinESPLabels)
+end
+
+local function removeCoinESP(coin)
+    local highlight = coinESPHighlights[coin]
+    if highlight then
+        highlight:Destroy()
+        coinESPHighlights[coin] = nil
+    end
+    removeWorldESPLabel(coin, coinESPLabels)
+end
+
+local function scanCoinsOnce()
+    if not coinESPEnabled then return end
+
+    -- One initial scan only. New objects are handled by DescendantAdded below.
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and isCoinESPTarget(obj) then
+            addCoinESP(obj)
+        end
+    end
+end
+
+local function setCoinESP(enabled)
+    coinESPEnabled = enabled
+
+    if coinESPAddedConnection then
+        coinESPAddedConnection:Disconnect()
+        coinESPAddedConnection = nil
+    end
+    if coinESPRemovingConnection then
+        coinESPRemovingConnection:Disconnect()
+        coinESPRemovingConnection = nil
+    end
+
+    if not enabled then
+        local tracked = {}
+        for coin in pairs(coinESPHighlights) do
+            table.insert(tracked, coin)
+        end
+        for _, coin in ipairs(tracked) do
+            removeCoinESP(coin)
+        end
+        return
+    end
+
+    scanCoinsOnce()
+
+    -- Only inspect the newly added instance; never rescan all Workspace descendants.
+    coinESPAddedConnection = workspace.DescendantAdded:Connect(function(obj)
+        if not coinESPEnabled or not obj:IsA("BasePart") then
+            return
+        end
+        task.defer(function()
+            if coinESPEnabled and obj:IsDescendantOf(workspace) then
+                addCoinESP(obj)
+            end
+        end)
+    end)
+
+    -- Clean up highlights when coins (or their containing models) are removed.
+    coinESPRemovingConnection = workspace.DescendantRemoving:Connect(function(obj)
+        if coinESPHighlights[obj] then
+            removeCoinESP(obj)
+        end
+        local tracked = {}
+        for coin in pairs(coinESPHighlights) do
+            if coin and coin:IsDescendantOf(obj) then
+                table.insert(tracked, coin)
+            end
+        end
+        for _, coin in ipairs(tracked) do
+            removeCoinESP(coin)
+        end
+    end)
+end
+
+local trapESPEnabled = false
+local trapESPHighlights = {}
+local trapESPAddedConnection = nil
+local trapESPRemovingConnection = nil
+
+local function addTrapESP(trap)
+    if not trapESPEnabled or not trap or trap.Name ~= "Trap" or trapESPHighlights[trap] then
+        return
+    end
+    if not (trap:IsA("Model") or trap:IsA("BasePart")) then return end
+
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "MOUSED_TrapESP"
+    highlight.Adornee = trap
+    highlight.FillColor = Color3.fromRGB(255, 55, 55)
+    highlight.OutlineColor = Color3.fromRGB(255, 120, 120)
+    highlight.FillTransparency = 0.45
+    highlight.OutlineTransparency = 0
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = trap
+    trapESPHighlights[trap] = highlight
+    setWorldESPLabel(trap, "TRAP", trapESPEnabled, trapESPLabels)
+end
+
+local function removeTrapESP(trap)
+    local highlight = trapESPHighlights[trap]
+    if highlight then
+        highlight:Destroy()
+        trapESPHighlights[trap] = nil
+    end
+    removeWorldESPLabel(trap, trapESPLabels)
+end
+
+local function setTrapESP(enabled)
+    trapESPEnabled = enabled
+    if trapESPAddedConnection then trapESPAddedConnection:Disconnect(); trapESPAddedConnection = nil end
+    if trapESPRemovingConnection then trapESPRemovingConnection:Disconnect(); trapESPRemovingConnection = nil end
+
+    if not enabled then
+        local tracked = {}
+        for trap in pairs(trapESPHighlights) do table.insert(tracked, trap) end
+        for _, trap in ipairs(tracked) do removeTrapESP(trap) end
+        return
+    end
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name == "Trap" then addTrapESP(obj) end
+    end
+
+    trapESPAddedConnection = workspace.DescendantAdded:Connect(function(obj)
+        if trapESPEnabled and obj.Name == "Trap" then
+            addTrapESP(obj)
+        end
+    end)
+    trapESPRemovingConnection = workspace.DescendantRemoving:Connect(function(obj)
+        removeTrapESP(obj)
+    end)
+end
+
 MainTab:CreateToggle({
     Name = "ESP",
     CurrentValue = false,
@@ -1134,6 +1573,24 @@ MainTab:CreateToggle({
     end,
 })
 
+MainTab:CreateToggle({
+    Name = "Coin ESP",
+    CurrentValue = false,
+    Flag = "CoinESP",
+    Callback = function(value)
+        setCoinESP(value)
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "Trap ESP",
+    CurrentValue = false,
+    Flag = "TrapESP",
+    Callback = function(value)
+        setTrapESP(value)
+    end,
+})
+
 local gunDropEspEnabled = false
 local gunDropHighlights = {} -- [part] = Highlight instance
 local gunDropWatcherConn = nil
@@ -1149,11 +1606,13 @@ local function addGunDropESP(part)
     highlight.Parent = part
 
     gunDropHighlights[part] = highlight
+    setWorldESPLabel(part, "GUN", gunDropEspEnabled, gunDropESPLabels)
     -- clean up automatically if the part itself gets destroyed/removed
     part.AncestryChanged:Connect(function(_, parent)
         if not parent and gunDropHighlights[part] then
             gunDropHighlights[part]:Destroy()
             gunDropHighlights[part] = nil
+            removeWorldESPLabel(part, gunDropESPLabels)
         end
     end)
 end
@@ -1164,6 +1623,7 @@ local function removeGunDropESP(part)
         highlight:Destroy()
         gunDropHighlights[part] = nil
     end
+    removeWorldESPLabel(part, gunDropESPLabels)
 end
 
 local function scanForGunDrops()
@@ -1200,8 +1660,40 @@ MainTab:CreateToggle({
         end)
     end,
 })
+local function refreshWorldESPLabels()
+    for target in pairs(coinESPLabels) do removeWorldESPLabel(target, coinESPLabels) end
+    for target in pairs(trapESPLabels) do removeWorldESPLabel(target, trapESPLabels) end
+    for target in pairs(gunDropESPLabels) do removeWorldESPLabel(target, gunDropESPLabels) end
+
+    if not colorBlindModeEnabled then return end
+    if coinESPEnabled then
+        for target in pairs(coinESPHighlights) do setWorldESPLabel(target, "COIN", true, coinESPLabels) end
+    end
+    if trapESPEnabled then
+        for target in pairs(trapESPHighlights) do setWorldESPLabel(target, "TRAP", true, trapESPLabels) end
+    end
+    if gunDropEspEnabled then
+        for target in pairs(gunDropHighlights) do setWorldESPLabel(target, "GUN", true, gunDropESPLabels) end
+    end
+end
+
+MainTab:CreateToggle({
+    Name = "Color Blind Mode",
+    CurrentValue = false,
+    Flag = "ColorBlindMode",
+    Callback = function(value)
+        colorBlindModeEnabled = value
+        if espEnabled then
+            for _, player in ipairs(Players:GetPlayers()) do
+                local character = player.Character
+                if character then updateESPLabel(player, character) end
+            end
+        end
+        refreshWorldESPLabels()
+    end,
+})
+
 -- ================= Get Gun button =================
-local AUTO_GET_GUN_MAX_DISTANCE = 5000
 
 local function findGunDropPart(fromPosition, maxDistance)
     local closestDrop, closestDistance
@@ -1292,8 +1784,8 @@ MainTab:CreateToggle({
                     or (backpack and backpack:FindFirstChild("Knife"))
                 local root = character and character:FindFirstChild("HumanoidRootPart")
 
-                if not hasGun and not hasKnife and root then
-                    local drop = findGunDropPart(root.Position, AUTO_GET_GUN_MAX_DISTANCE)
+                if not isLocalPlayerDead() and not hasGun and not hasKnife and root then
+                    local drop = findGunDropPart()
                     if drop then
                         touchGunDrop(drop)
                         task.wait(0.75)
@@ -1326,6 +1818,79 @@ MainTab:CreateButton({
     Name = "Bring Innocent(Client)",
     Callback = function()
         BringPlayers("None")
+    end
+})
+
+-- ================= Role Spectator =================
+local function spectateRole(roleName)
+    local target = nil
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local data = getPlayerRoundData(player)
+            local role = data and string.lower(tostring(data.Role or ""))
+            local matchesRole = role == string.lower(roleName)
+
+            -- Spectate Sheriff also includes the Hero or an Innocent carrying the Gun.
+            if string.lower(roleName) == "sheriff" then
+                matchesRole = role == "sheriff"
+                    or role == "hero"
+                    or (role == "innocent" and hasGun(player))
+            end
+
+            if data and data.Dead ~= true and matchesRole then
+                target = player
+                break
+            end
+        end
+    end
+
+    if not target or not target.Character then
+        Rayfield:Notify({
+            Title = "Role Spectator",
+            Content = roleName .. " was not found in this round.",
+            Duration = 3
+        })
+        return
+    end
+
+    local humanoid = target.Character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        Rayfield:Notify({Title = "Role Spectator", Content = "Target character is not ready.", Duration = 3})
+        return
+    end
+
+    workspace.CurrentCamera.CameraSubject = humanoid
+    Rayfield:Notify({
+        Title = "Role Spectator",
+        Content = "Spectating " .. getESPRoleText(target) .. ": " .. target.DisplayName,
+        Duration = 3
+    })
+end
+
+MainTab:CreateButton({
+    Name = "Spectate Murderer",
+    Callback = function()
+        spectateRole("Murderer")
+    end
+})
+
+MainTab:CreateButton({
+    Name = "Spectate Sheriff",
+    Callback = function()
+        spectateRole("Sheriff")
+    end
+})
+
+MainTab:CreateButton({
+    Name = "Stop Role Spectating",
+    Callback = function()
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            workspace.CurrentCamera.CameraSubject = humanoid
+            Rayfield:Notify({Title = "Role Spectator", Content = "Camera returned to you.", Duration = 2})
+        end
     end
 })
 
@@ -1534,6 +2099,10 @@ local function hasTool(player, toolName)
 end
 -- position to aim at (their root part), only if they're alive
 local function getAimPos(player)
+    if not isRoundPlayerAlive(player) then
+        return nil
+    end
+
     local char = player.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1644,6 +2213,9 @@ end
 local function handleSilentAim(remote, ...)
     local args = {...}
     local lp = Players.LocalPlayer
+    -- Silent Aim is disabled while the local player is dead; otherwise it has no distance cap.
+    if isLocalPlayerDead() then return false end
+
     local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
     if not myRoot then return false end
 
@@ -1676,7 +2248,7 @@ local function handleSilentAim(remote, ...)
                 local pos = getFrontTarget(plr)
                 if pos then
                     local dist = (pos - myRoot.Position).Magnitude
-                    if dist < SILENT_AIM_MAX_DISTANCE and (not bestDist or dist < bestDist) then
+                    if not bestDist or dist < bestDist then
                         bestPos, bestDist = pos, dist
                     end
                 end
@@ -1878,7 +2450,7 @@ local function findThreat(root, range)
     local best, bestPos, bestDist
 
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= lp then
+        if plr ~= lp and isRoundPlayerAlive(plr) then
             local char = plr.Character
             if char and char:FindFirstChild("Knife") then
                 local theirRoot = char:FindFirstChild("HumanoidRootPart")
@@ -1991,7 +2563,7 @@ local function autoIdleStep(humanoid, root, startRole)
         if startRole == "none" then
             if findThreat(root) then return false end -- chaser appeared, stop and run
             local drop = getGunDrop()
-            if drop and (drop.Position - root.Position).Magnitude <= AUTO_MAX_DISTANCE then
+            if drop then
                 return false
             end
         end
@@ -2000,7 +2572,7 @@ local function autoIdleStep(humanoid, root, startRole)
 
     if startRole == "none" then
         local drop = getGunDrop()
-        if drop and (drop.Position - root.Position).Magnitude <= AUTO_MAX_DISTANCE then
+        if drop then
             local function dropOk()
                 return autoPlayEnabled
                     and getRole() == "none"
@@ -2083,9 +2655,7 @@ local function autoKnifeStep(humanoid, root, char)
             local pos = getAimPos(plr)
             if pos then
                 local dist = (pos - root.Position).Magnitude
-                if dist <= AUTO_MAX_DISTANCE then
-                    table.insert(targets, {pos = pos, dist = dist})
-                end
+                table.insert(targets, {pos = pos, dist = dist})
             end
         end
     end
@@ -2128,7 +2698,7 @@ local function startAutoPlay()
             local root = char and char:FindFirstChild("HumanoidRootPart")
             local humanoid = char and char:FindFirstChildOfClass("Humanoid")
 
-            if not root or not humanoid or humanoid.Health <= 0 then
+            if not root or not humanoid or humanoid.Health <= 0 or isLocalPlayerDead() then
                 task.wait(0.5)
             else
                 local ok, err = pcall(function()
@@ -2177,7 +2747,7 @@ MainTab:CreateToggle({
     end,
 })
 
-local function autoPlayTweenMove(root, destination, stillEnabled)
+local function autoPlayTweenMove(root, destination, stillEnabled, facePosition)
     if not root or not root.Parent or not stillEnabled() then
         return false
     end
@@ -2189,6 +2759,13 @@ local function autoPlayTweenMove(root, destination, stillEnabled)
         targetCFrame = CFrame.new(destination) * (root.CFrame - root.Position)
     else
         return false
+    end
+
+    -- Optional facing direction, used when the Murderer chases a player.
+    -- TweenService smoothly interpolates both position and orientation.
+    if typeof(facePosition) == "Vector3"
+        and (facePosition - targetCFrame.Position).Magnitude > 0.1 then
+        targetCFrame = CFrame.lookAt(targetCFrame.Position, facePosition)
     end
 
     local distance = (targetCFrame.Position - root.Position).Magnitude
@@ -2260,6 +2837,35 @@ local function autoPlayTweenMove(root, destination, stillEnabled)
         and root.Parent ~= nil
 end
 
+local function autoPlayTweenTeleport(root, position)
+    if not root or not root.Parent then
+        return false
+    end
+
+    if activeAutoPlayTween then
+        pcall(function()
+            activeAutoPlayTween:Cancel()
+        end)
+        activeAutoPlayTween = nil
+    end
+
+    root.CFrame = CFrame.new(position)
+    return true
+end
+
+local function autoPlayTweenReturnToSavedPosition(root)
+    if not autoPlayTweenAtStandby or not autoPlayTweenSavedPosition then
+        return false
+    end
+
+    local returned = autoPlayTweenTeleport(root, autoPlayTweenSavedPosition)
+    if returned then
+        autoPlayTweenAtStandby = false
+        autoPlayTweenSavedPosition = nil
+    end
+    return returned
+end
+
 local function autoPlayTweenLoop(myToken, myWorkerToken)
     local function stillEnabled()
         return autoPlayTweenEnabled
@@ -2273,12 +2879,52 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
             local root = character and character:FindFirstChild("HumanoidRootPart")
             local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 
-            if not root or not humanoid or humanoid.Health <= 0 then
+            if not root or not humanoid or humanoid.Health <= 0 or isLocalPlayerDead() then
                 task.wait(0.4)
                 return
             end
 
             local role = getRole()
+
+            -- Murderer, Sheriff, and Hero collect coins before doing their role tasks.
+            -- Knife = Murderer; Gun = Sheriff or Hero.
+            if role == "knife" or role == "gun" then
+                local roleCoinCount = getLocalRoundCoinCount()
+
+                if roleCoinCount == nil then
+                    -- Do not start role behavior until the live coin count is available.
+                    task.wait(0.4)
+                    return
+                end
+
+                if roleCoinCount < AUTO_PLAY_TWEEN_COIN_TARGET then
+                    local coin = findClosestCoinServer(
+                        root.Position,
+                        autoPlayTweenCoinsDone
+                    )
+
+                    if coin and isValidCoinServer(coin) then
+                        autoPlayTweenMove(root, coin.Position, stillEnabled)
+
+                        -- Recheck the live count after moving; never collect at 50+.
+                        local countBeforeTouch = getLocalRoundCoinCount()
+                        if stillEnabled()
+                            and countBeforeTouch ~= nil
+                            and countBeforeTouch < AUTO_PLAY_TWEEN_COIN_TARGET
+                            and isValidCoinServer(coin) then
+                            pcall(function()
+                                firetouchinterest(root, coin, 0)
+                                firetouchinterest(root, coin, 1)
+                            end)
+                            autoPlayTweenCoinsDone[coin] = true
+                        end
+                    else
+                        task.wait(0.4)
+                    end
+
+                    return
+                end
+            end
 
             if role == "knife" then
                 local tool = equipTool(humanoid, character, "Knife")
@@ -2314,7 +2960,17 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
                             end)
                         end
                     else
-                        autoPlayTweenMove(root, closestPosition, stillEnabled)
+                        local directionToPlayer = closestPosition - root.Position
+                        if directionToPlayer.Magnitude > 0.01 then
+                            -- Stop just short of the player and face them throughout the tween.
+                            local approachPosition = closestPosition - directionToPlayer.Unit * 3
+                            autoPlayTweenMove(
+                                root,
+                                approachPosition,
+                                stillEnabled,
+                                closestPosition
+                            )
+                        end
                     end
                 end
 
@@ -2323,6 +2979,16 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
                 local _, murdererPosition, distance = findMurderer(root.Position)
 
                 if murdererPosition and distance then
+                    -- Face the Murderer in place; preserve the HumanoidRootPart position.
+                    local flatMurdererPosition = Vector3.new(
+                        murdererPosition.X,
+                        root.Position.Y,
+                        murdererPosition.Z
+                    )
+                    if (flatMurdererPosition - root.Position).Magnitude > 0.01 then
+                        root.CFrame = CFrame.lookAt(root.Position, flatMurdererPosition)
+                    end
+
                     local origin = (character:FindFirstChild("Head") or root).Position
 
                     if hasClearShot(origin, murdererPosition)
@@ -2338,7 +3004,8 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
                             autoPlayTweenMove(
                                 root,
                                 murdererPosition + direction.Unit * AUTO_SHOOT_STANDOFF,
-                                stillEnabled
+                                stillEnabled,
+                                murdererPosition
                             )
                         end
                     end
@@ -2346,6 +3013,32 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
 
             else
                 local _, threatPosition = findThreat(root)
+                local drop = getGunDrop()
+                local coinCount = getLocalRoundCoinCount()
+
+                -- 50 coins has priority over every other innocent-role task.
+                -- Save the pre-standby position once, then teleport to the exact
+                -- requested coordinates and remain there while the count is 50+.
+                if coinCount ~= nil and coinCount >= AUTO_PLAY_TWEEN_COIN_TARGET then
+                    if not autoPlayTweenAtStandby then
+                        autoPlayTweenSavedPosition = root.Position
+                        autoPlayTweenAtStandby = true
+                    end
+
+                    local standbyPosition = AUTO_PLAY_TWEEN_STANDBY_POSITION
+                    if (root.Position - standbyPosition).Magnitude > 3 then
+                        autoPlayTweenTeleport(root, standbyPosition)
+                    end
+
+                    task.wait(0.4)
+                    return
+                end
+
+                -- If we were waiting at the standby point, return to the saved
+                -- position as soon as a real task appears (a threat or GunDrop).
+                if autoPlayTweenAtStandby and (threatPosition or drop) then
+                    autoPlayTweenReturnToSavedPosition(root)
+                end
 
                 if threatPosition then
                     local away = Vector3.new(
@@ -2375,18 +3068,42 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
                             end
                         end
                     end
+                elseif drop and drop:IsDescendantOf(workspace) then
+                    -- A GunDrop is a task: leave standby and go collect it.
+                    if autoPlayTweenAtStandby then
+                        autoPlayTweenReturnToSavedPosition(root)
+                    end
+
+                    autoPlayTweenMove(root, drop.Position, stillEnabled)
+
+                    if stillEnabled() and drop:IsDescendantOf(workspace) then
+                        pcall(function()
+                            firetouchinterest(root, drop, 0)
+                            firetouchinterest(root, drop, 1)
+                        end)
+                    end
+                elseif coinCount == nil then
+                    -- Coin data is unavailable: fail safely and do not collect.
+                    task.wait(0.4)
+                elseif coinCount >= AUTO_PLAY_TWEEN_COIN_TARGET then
+                    -- At 50 coins, stop farming. Save the current position once,
+                    -- then wait at the requested standby location for another task.
+                    if not autoPlayTweenAtStandby then
+                        autoPlayTweenSavedPosition = root.Position
+                        autoPlayTweenAtStandby = true
+                        autoPlayTweenTeleport(root, AUTO_PLAY_TWEEN_STANDBY_POSITION)
+                    end
+                    task.wait(0.4)
                 else
-                    local drop = getGunDrop()
-
-                    if drop and drop:IsDescendantOf(workspace) then
-                        autoPlayTweenMove(root, drop.Position, stillEnabled)
-
-                        if stillEnabled() and drop:IsDescendantOf(workspace) then
-                            pcall(function()
-                                firetouchinterest(root, drop, 0)
-                                firetouchinterest(root, drop, 1)
-                            end)
+                    -- Re-read the live table immediately before choosing a coin.
+                    local latestCoinCount = getLocalRoundCoinCount()
+                    if latestCoinCount == nil or latestCoinCount >= AUTO_PLAY_TWEEN_COIN_TARGET then
+                        if latestCoinCount ~= nil and not autoPlayTweenAtStandby then
+                            autoPlayTweenSavedPosition = root.Position
+                            autoPlayTweenAtStandby = true
+                            autoPlayTweenTeleport(root, AUTO_PLAY_TWEEN_STANDBY_POSITION)
                         end
+                        task.wait(0.4)
                     else
                         local coin = findClosestCoinServer(
                             root.Position,
@@ -2396,7 +3113,11 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
                         if coin and isValidCoinServer(coin) then
                             autoPlayTweenMove(root, coin.Position, stillEnabled)
 
-                            if stillEnabled() and isValidCoinServer(coin) then
+                            -- Check again after the tween; never touch a coin at 50+.
+                            local countBeforeTouch = getLocalRoundCoinCount()
+                            if stillEnabled() and countBeforeTouch ~= nil
+                                and countBeforeTouch < AUTO_PLAY_TWEEN_COIN_TARGET
+                                and isValidCoinServer(coin) then
                                 pcall(function()
                                     firetouchinterest(root, coin, 0)
                                     firetouchinterest(root, coin, 1)
@@ -2422,6 +3143,46 @@ local function autoPlayTweenLoop(myToken, myWorkerToken)
     end
 end
 
+local autoPrestigeEnabled = false
+local autoPrestigeToken = 0
+
+MainTab:CreateToggle({
+    Name = "Auto Prestige",
+    CurrentValue = false,
+    Flag = "AutoPrestigeToggle",
+    Callback = function(value)
+        autoPrestigeEnabled = value
+        autoPrestigeToken += 1
+        local myToken = autoPrestigeToken
+
+        if not value then
+            return
+        end
+
+        task.spawn(function()
+            while autoPrestigeEnabled and autoPrestigeToken == myToken do
+                task.wait(10)
+
+                if not autoPrestigeEnabled or autoPrestigeToken ~= myToken then
+                    break
+                end
+
+                local ok, err = pcall(function()
+                    game:GetService("ReplicatedStorage")
+                        :WaitForChild("Remotes")
+                        :WaitForChild("Inventory")
+                        :WaitForChild("Prestige")
+                        :FireServer()
+                end)
+
+                if not ok then
+                    warn("[Auto Prestige] Prestige request failed: " .. tostring(err))
+                end
+            end
+        end)
+    end,
+})
+
 MainTab:CreateToggle({
     Name = "Auto Play (Tween)",
     CurrentValue = false,
@@ -2445,6 +3206,8 @@ MainTab:CreateToggle({
         end
 
         autoPlayTweenCoinsDone = {}
+        autoPlayTweenSavedPosition = nil
+        autoPlayTweenAtStandby = false
         scanGunDrop()
 
         task.spawn(function()
@@ -2489,6 +3252,43 @@ SettingsTab:CreateButton({
     end,
 })
 
+SettingsTab:CreateButton({
+    Name = "Server Hop",
+    Callback = function()
+        local ok, result = pcall(function()
+            local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+            return HttpService:JSONDecode(game:HttpGet(url))
+        end)
+
+        if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
+            Rayfield:Notify({Title = "Server Hop", Content = "Could not retrieve the public server list.", Duration = 3})
+            return
+        end
+
+        local selectedServer = nil
+        for _, server in ipairs(result.data) do
+            local playing = tonumber(server.playing)
+            local maximum = tonumber(server.maxPlayers)
+            if server.id ~= game.JobId and playing and maximum and playing < maximum then
+                if not selectedServer or playing < (tonumber(selectedServer.playing) or math.huge) then
+                    selectedServer = server
+                end
+            end
+        end
+
+        if not selectedServer then
+            Rayfield:Notify({Title = "Server Hop", Content = "No other available public server was found.", Duration = 3})
+            return
+        end
+
+        Rayfield:Notify({Title = "Server Hop", Content = "Joining a server with " .. tostring(selectedServer.playing) .. " players.", Duration = 3})
+        task.wait(0.25)
+        pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, selectedServer.id, LocalPlayer)
+        end)
+    end,
+})
+
 SettingsTab:CreateToggle({
     Name = "Disable 3D Rendering",
     CurrentValue = false,
@@ -2524,4 +3324,11 @@ SettingsTab:CreateToggle({
             end
         end
     end,
+})
+
+-- ================= Credits =================
+SettingsTab:CreateSection("Credits")
+SettingsTab:CreateParagraph({
+    Title = "MOUSED MM2 Hub",
+    Content = "Hub Developer: Nonfakerr\nFeature Inspiration: AkiraDev\nSource: github.com/akiradv\n\nThe role spectator, coin ESP, trap ESP, and server hop ideas were adapted independently for this hub."
 })
